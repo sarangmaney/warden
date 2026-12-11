@@ -1,0 +1,23 @@
+{
+  "name": "warden",
+  "owner": {
+    "name": "Sarang Maney",
+    "url": "https://github.com/sarangmaney"
+  },
+  "metadata": {
+    "description": "The warden census skill for Claude Code.",
+    "version": "1.0.0"
+  },
+  "plugins": [
+    {
+      "name": "warden",
+      "source": "./",
+      "description": "Warden census of a codebase: finds idle code, copied code, broken imports and promised features with no code before you build more on an AI-built project.",
+      "version": "1.0.0",
+      "author": { "name": "Sarang Maney" },
+      "license": "MIT",
+      "category": "development",
+      "keywords": ["code-audit", "vibe-coding", "refactoring", "dead-code"]
+    }
+  ]
+}

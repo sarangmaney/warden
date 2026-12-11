@@ -1,0 +1,13 @@
+{
+  "name": "warden",
+  "version": "1.0.0",
+  "description": "Warden census of a codebase: every file is a cell, every function a prisoner. Finds idle code, copied code, broken imports and promised features with no code before you build more on an AI-built project.",
+  "author": {
+    "name": "Sarang Maney",
+    "url": "https://github.com/sarangmaney"
+  },
+  "homepage": "https://github.com/sarangmaney/warden",
+  "repository": "https://github.com/sarangmaney/warden",
+  "license": "MIT",
+  "keywords": ["code-audit", "vibe-coding", "refactoring", "dead-code", "duplicate-code", "census", "skill"]
+}
