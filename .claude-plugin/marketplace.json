@@ -6,14 +6,14 @@
   },
   "metadata": {
     "description": "The warden census skill for Claude Code.",
-    "version": "1.0.0"
+    "version": "1.1.0"
   },
   "plugins": [
     {
       "name": "warden",
       "source": "./",
       "description": "Warden census of a codebase: finds idle code, copied code, broken imports and promised features with no code before you build more on an AI-built project.",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "author": { "name": "Sarang Maney" },
       "license": "MIT",
       "category": "development",

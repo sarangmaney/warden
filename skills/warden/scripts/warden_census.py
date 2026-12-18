@@ -167,18 +167,22 @@ def py_cell(path: str, src: str) -> dict:
         tree = ast.parse(src)
     except SyntaxError as e:
         return {'error': f'syntax error line {e.lineno}: {e.msg}', 'imports': [], 'strings': [], 'prisoners': [], 'doc': ''}
-    imports, strings, prisoners = set(), set(), []
+    imports, strings, prisoners, aliases = set(), set(), [], {}
     mod = module_of(path) or ''
     pkg = mod.split('.') if path.endswith('__init__.py') else mod.split('.')[:-1]
     for n in ast.walk(tree):
         if isinstance(n, ast.Import):
             imports.update(a.name for a in n.names)
+            for a in n.names:
+                aliases[a.asname or a.name.split('.')[0]] = a.name if a.asname else a.name.split('.')[0]
         elif isinstance(n, ast.ImportFrom):
             base = n.module or ''
             if n.level:
                 base = '.'.join(pkg[:len(pkg) - n.level + 1] + ([n.module] if n.module else []))
             imports.add(base)
             imports.update(f'{base}.{a.name}' for a in n.names)
+            for a in n.names:
+                aliases[a.asname or a.name] = f'{base}.{a.name}'
         elif isinstance(n, ast.Constant) and isinstance(n.value, str) and 3 < len(n.value) < 200:
             strings.add(n.value)
 
@@ -205,7 +209,8 @@ def py_cell(path: str, src: str) -> dict:
          and not PLATE.search(l) and 'coding' not in l), '')
     main = bool(re.search(r'__name__\s*==\s*[\'"]__main__[\'"]', src)) or path.endswith('__main__.py') \
         or 'ArgumentParser(' in src or src.startswith('#!')
-    return {'doc': doc, 'imports': sorted(imports), 'strings': sorted(strings), 'prisoners': prisoners, 'main': main}
+    return {'doc': doc, 'imports': sorted(imports), 'strings': sorted(strings), 'prisoners': prisoners, 'main': main,
+            'aliases': aliases}
 
 
 def end_of_block(lines: list[str], i: int) -> int:
@@ -322,6 +327,199 @@ def run_tests(root: Path) -> dict:
         return {'command': ' '.join(cmd), 'ok': r.returncode == 0, 'tail': tail}
     except (OSError, subprocess.TimeoutExpired) as e:
         return {'command': ' '.join(cmd), 'ok': False, 'tail': f'could not finish: {e}'}
+
+
+HTTP_MARK = re.compile(r'BaseHTTPRequestHandler|def do_(?:GET|POST|PUT|DELETE)|http\.server|Flask\(|FastAPI\(|APIRouter\(|'
+                       r'express\(|aiohttp|Starlette|createServer|socketserver|web\.Application')
+ROUTE_CMP = re.compile(r"(?:\bpath|\.path|\burl|\broute|\bpathname)\s*(?:==|\.startswith\(\(?|\s+in\s*[(\[{])\s*(['\"])(/[^'\"\s]*)\1")
+PATH_LIT = re.compile(r"(['\"])(/[A-Za-z0-9_.\-/]*)\1")
+CALL = re.compile(r'([A-Za-z_][\w.]*)\s*\(')
+DICT_ROUTE = re.compile(r"^\s*(['\"])(/[A-Za-z0-9_.\-/{}]+)\1\s*:\s*\S")
+API_LIKE = re.compile(r"^/(?:api|v\d)/")
+
+
+def route_prefix(r: str) -> str:
+    seg = [x for x in r.split('?')[0].strip('/').split('/') if x]
+    if not seg:
+        return '/'
+    if seg[0] in ('api', 'v1', 'v2', 'v3') and len(seg) > 1:
+        return '/' + '/'.join(seg[:2])
+    return '/' + seg[0]
+
+
+def route_blocks(src: str, server: bool) -> list:
+    """Routes a hand-written dispatcher compares against (`if u.path == '/api/x': ...`) or lists in a dispatch
+    table (`'/api/x': handler,`), each with its handler block. Outside obvious servers only /api/ and /vN/ paths count."""
+    lines, out = src.splitlines(), []
+    openapi_doc = bool(re.search(r"['\"]openapi['\"]\s*:", src))   # an API description lists paths it does not serve
+    for i, l in enumerate(lines):
+        d = None if openapi_doc else DICT_ROUTE.match(l)
+        if d and re.search(r":\s*\{\s*['\"](?:get|post|put|patch|delete|summary|description|parameters)['\"]", l, re.I):
+            continue                                    # an OpenAPI description, not a route that serves anything
+        if d and (server or API_LIKE.match(d.group(2))):
+            j = i + 1
+            while j < len(lines) and j - i < 15 and not DICT_ROUTE.match(lines[j]) and not lines[j].strip().startswith(('}', ')')):
+                j += 1
+            out.append({'routes': [d.group(2)], 'line': i + 1, 'block': '\n'.join(lines[i:j])})
+            continue
+        m = ROUTE_CMP.search(l)
+        if not m or not (server or API_LIKE.match(m.group(2))):
+            continue
+        ind, j = len(l) - len(l.lstrip()), i + 1
+        while j < len(lines) and j - i < 80:
+            t = lines[j]
+            if t.strip() and len(t) - len(t.lstrip()) <= ind:
+                break
+            j += 1
+        routes = [m.group(2) for m in PATH_LIT.finditer(l)]
+        out.append({'routes': routes or ['/'], 'line': i + 1, 'block': '\n'.join(lines[i:j])})
+    return out
+
+
+def feature_register(files, texts, info, mods, uses, reach, employers, plates, tests, added, changed, status, twins):
+    def body_of(f, name):
+        p = next((p for p in info[f]['prisoners'] if p['name'] == name), None)
+        return '\n'.join(texts[f].splitlines()[p['line'] - 1:p['end']]) if p else ''
+
+    def resolve(f, block, depth=3):
+        """Cells and same-file helpers a block of code calls (helpers followed up to `depth` levels)."""
+        al, own = info[f].get('aliases', {}), {p['name'] for p in info[f]['prisoners']}
+        hits, helpers, todo = set(), [], [block]
+        for _ in range(depth):
+            nxt = []
+            for b in todo:
+                for name in CALL.findall(b):
+                    parts = name.split('.')
+                    head = parts[1] if parts[0] in ('self', 'cls') and len(parts) > 1 else parts[0]
+                    if head in al:
+                        full = al[head].split('.') + parts[1:]
+                        for k in range(len(full), 0, -1):
+                            m = '.'.join(full[:k])
+                            if m in mods:
+                                if mods[m] != f:
+                                    hits.add(mods[m])
+                                break
+                    elif head in own and head not in helpers:
+                        helpers.append(head)
+                        nxt.append(body_of(f, head))
+            todo = nxt
+        return hits, helpers
+
+    feats, seen_entry = [], set()
+
+    def add(kind, name, entries, start_cells, does, routes=(), line=0, calls=(), api_calls=()):
+        cells = set(entries) | (reach(start_cells) if start_cells else set())
+        cells -= tests
+        tw = sum(1 for t in twins if t['kind'] != 'same name' and set(t['cells']) & cells)
+        entry_dates = [added.get(e, '') for e in entries if added.get(e)]
+        first = sorted(entries)[0]
+        if kind == 'command':
+            st = 'by hand'
+        else:
+            st = ('live' if any(status.get(e) == 'working' for e in entries) else
+                  'by hand' if any(status.get(e, '').startswith('on call') for e in entries) else status.get(first, ''))
+        feats.append({'id': 'F%03d' % (len(feats) + 1), 'kind': kind, 'name': name,
+                      'entry': ', '.join('%s %s' % (plates[e], e) for e in sorted(entries)), 'line': line,
+                      'status': st, 'does': does, 'routes': sorted(set(routes)), 'calls': list(calls)[:25],
+                      'api_calls': sorted(set(api_calls))[:60], 'uses_features': [],
+                      'cells': sorted(cells), 'cell_count': len(cells),
+                      'prisoner_count': sum(len(info[c]['prisoners']) for c in cells if c in info),
+                      'arrived': min(entry_dates) if entry_dates else 'uncommitted',
+                      'last_changed': max((changed.get(e, '') or '' for e in entries), default=''),
+                      'code_last_changed': max((changed.get(c, '') or '' for c in cells), default=''),
+                      'copied_code_groups': tw})
+
+    # services and runner scripts, grouped by what starts them
+    groups = collections.defaultdict(set)
+    for f, es in employers.items():
+        for e in es:
+            if not e.startswith(('command', 'HTTP routes', 'page', 'web route')):
+                groups[e].add(f)
+    kinds = {'launchd': 'service', 'runner': 'runner script', 'cron': 'scheduled job', 'CI': 'CI job', 'npm': 'npm script'}
+    for e, fs in sorted(groups.items()):
+        add(kinds.get(e.split(' ', 1)[0], e.split(' ', 1)[0]), e, fs, fs,
+            '; '.join(filter(None, (info[f].get('doc', '') for f in sorted(fs))))[:300])
+        seen_entry |= fs
+
+    # HTTP route groups: hand-written dispatchers and decorator routes, handler code followed into other files
+    route_feats = {}
+    for f in files:
+        if info[f]['lang'] not in ('py', 'js') or f in tests:
+            continue
+        blocks = route_blocks(texts[f], bool(HTTP_MARK.search(texts[f]))) if info[f]['lang'] == 'py' or HTTP_MARK.search(texts[f]) else []
+        for p in info[f]['prisoners']:
+            if p['routes']:
+                blocks.append({'routes': [r.split(' ', 1)[1] for r in p['routes']], 'line': p['line'], 'block': body_of(f, p['name'])})
+        if info[f]['lang'] == 'js':
+            for m in ROUTE_JS.finditer(texts[f]):
+                ln = texts[f].count('\n', 0, m.start())
+                blocks.append({'routes': [m.group(2)], 'line': ln + 1, 'block': '\n'.join(texts[f].splitlines()[ln:ln + 40])})
+        for b in blocks:
+            hits, helpers = resolve(f, b['block']) if info[f]['lang'] == 'py' else (set(), [])
+            for r in b['routes']:
+                g = route_feats.setdefault((f, route_prefix(r)), {'routes': set(), 'hits': set(), 'calls': [], 'line': 0})
+                g['routes'].add(r)
+                g['hits'] |= hits
+                g['calls'] += [h for h in helpers if h not in g['calls']]
+                g['line'] = g['line'] or b['line']
+    for (f, pref), g in sorted(route_feats.items()):
+        docs = '; '.join(filter(None, (info[h].get('doc', '') for h in sorted(g['hits'])[:3])))
+        add('API route group', pref + ('*' if len(g['routes']) > 1 else ''), {f}, g['hits'], docs[:300],
+            routes=g['routes'], line=g['line'], calls=g['calls'])
+
+    # pages: each HTML page, the scripts and styles it loads, and the API routes it calls
+    for f in files:
+        if info[f]['lang'] != 'html' or f in tests or re.match(r'(docs?|documentation)/', f):
+            continue
+        cells = reach({f})
+        api = [m.group(2) for c in cells if c in texts and info[c]['lang'] in ('html', 'js')
+               for m in PATH_LIT.finditer(texts[c]) if m.group(2).startswith(('/api/', '/v1/', '/v2/'))]
+        add('page', f, {f}, {f}, info[f].get('doc', ''), api_calls=api)
+
+    # commands someone runs by hand (not already counted as a service)
+    for f in files:
+        if 'command' in employers.get(f, ()) and f not in seen_entry and f not in tests:
+            m = module_of(f)
+            name = ('python -m ' + m[:-len('.__main__')] if m and m.endswith('.__main__') else
+                    'python -m ' + m if m else f)
+            add('command', name, {f}, {f}, info[f].get('doc', ''))
+
+    # pages call route groups: link them
+    by_prefix = collections.defaultdict(list)
+    for ft in feats:
+        if ft['kind'] == 'API route group':
+            by_prefix[ft['name'].rstrip('*')].append(ft['id'])
+    for ft in feats:
+        if ft['kind'] == 'page':
+            ft['uses_features'] = sorted({i for r in ft['api_calls'] for i in by_prefix.get(route_prefix(r), [])})
+    return feats
+
+
+def feature_numbers(out_dir: Path, feats: list) -> None:
+    """Stable feature ids (F001 ...): a feature keeps its number for ever, keyed by kind + name + entry file;
+    new ones get the next free number."""
+    tsv, known = out_dir / 'features.tsv', {}
+    if tsv.exists():
+        for r in tsv.read_text().splitlines()[1:]:
+            p = r.split('\t')
+            if len(p) >= 4:
+                known[(p[1], p[2], p[3])] = p[0]
+    nxt = max([int(v[1:]) for v in known.values()] or [0]) + 1
+    old_to_new = {}
+    key_of = lambda f: (f['kind'], f['name'], f['entry'].split(', ')[0].split(' ', 1)[-1])
+    for f in feats:
+        key = key_of(f)
+        if key not in known:
+            known[key] = 'F%03d' % nxt
+            nxt += 1
+        old_to_new[f['id']] = known[key]
+    for f in feats:
+        f['id'] = old_to_new[f['id']]
+        f['uses_features'] = sorted(old_to_new.get(i, i) for i in f.get('uses_features', []))
+    feats.sort(key=lambda f: f['id'])
+    live = {key_of(f) for f in feats}
+    tsv.write_text('id\tkind\tname\tentry\tpresent\n' + ''.join(
+        f'{v}\t{k[0]}\t{k[1]}\t{k[2]}\t{"yes" if k in live else "gone"}\n' for k, v in sorted(known.items(), key=lambda kv: kv[1])))
 
 
 def census(a) -> dict:
@@ -566,6 +764,18 @@ def census(a) -> dict:
     rank = {'same file': 0, 'same body': 1, 'same name': 2}
     twins.sort(key=lambda t: (rank[t['kind']], -t['size_lines']))
 
+    # ---- features: every entry point (service, route group, page, command, runner) and the code it reaches
+    features = feature_register(files, texts, info, mods, uses, reach, employers, plates, tests, added, changed,
+                                {c['cell']: c['status'] for c in out_cells}, twins)
+    feature_numbers(out_dir, features)
+    in_feature = collections.defaultdict(list)
+    for ft in features:
+        for c in ft['cells']:
+            in_feature[c].append(ft['id'])
+    for c in out_cells:
+        c['features'] = len(in_feature.get(c['cell'], ()))
+        c['feature_ids'] = in_feature.get(c['cell'], [])[:30]
+
     # ---- promises (for the warden to match against the register)
     promises = []
     plan_files = [Path(p).expanduser() for p in (a.plan or [])]
@@ -598,6 +808,7 @@ def census(a) -> dict:
     return {'made': dt.datetime.now().isoformat(timespec='seconds'), 'repo': str(root),
             'head': repo.git('rev-parse', '--short', 'HEAD').strip(), 'out_dir': str(out_dir),
             'cells': out_cells, 'prisoners': out_prisoners, 'twins': twins, 'cracks': cracks, 'promises': promises,
+            'features': features,
             'tests': tests_result}
 
 
@@ -658,6 +869,13 @@ def register_md(r: dict) -> str:
     if named:
         L.append(f'\nSame name in several cells ({len(named)}; often fine, check the biggest): '
                  + '; '.join(', '.join(f'`{x}`' for x in t['prisoners'][:4]) for t in named[:40]) + '\n')
+    fk = collections.Counter(f['kind'] for f in r.get('features', []))
+    L.append('\n## Features (entry points and the code they reach)\n\n' + ''.join(f'- {k}: {v}\n' for k, v in fk.most_common()))
+    L.append('\n| id | kind | name | status | files | arrived | last changed |\n|---|---|---|---|---|---|---|\n')
+    L += [f"| {f['id']} | {f['kind']} | `{f['name']}` | {f['status']} | {f['cell_count']} | {f['arrived']} | {f['last_changed']} |\n"
+          for f in r.get('features', [])]
+    orphans = [c for c in r['cells'] if not c.get('features') and c['status'] not in ('guard (test)', 'orders (config)')]
+    L.append(f'\nFiles that belong to no feature: {len(orphans)} (see cells.csv, column features = 0).\n')
     L.append('\n## Wings (top-level folders)\n\n| wing | cells | working | on call | idle |\n|---|---|---|---|---|\n')
     wings = collections.defaultdict(collections.Counter)
     for c in r['cells']:
@@ -720,13 +938,17 @@ def main(argv=None):
     (out_dir / 'history' / f"census-{r['made'].replace(':', '')}.json").write_text(json.dumps(r))
     (out_dir / 'register.md').write_text(register_md(r))
     write_csv(out_dir / 'cells.csv', r['cells'], ['cell_no', 'cell', 'wing', 'lang', 'lines', 'status', 'does', 'arrived',
-                                                  'last_changed', 'employed_by', 'used_by_count', 'used_by', 'prisoners', 'error'])
+                                                  'last_changed', 'employed_by', 'used_by_count', 'used_by', 'prisoners', 'features', 'feature_ids', 'error'])
+    write_csv(out_dir / 'features.csv', [dict(f, cells=[c for c in f['cells']][:200]) for f in r['features']],
+              ['id', 'kind', 'name', 'status', 'entry', 'line', 'does', 'routes', 'calls', 'api_calls', 'uses_features',
+               'cell_count', 'prisoner_count', 'arrived', 'last_changed', 'copied_code_groups', 'cells'])
     write_csv(out_dir / 'prisoners.csv', r['prisoners'], ['location', 'cell_no', 'cell', 'prisoner', 'kind', 'line', 'size_lines',
                                                           'status', 'does', 'arrived', 'routes', 'mentions_elsewhere', 'mentioned_in', 'same_name_defs'])
     print(json.dumps({'register': str(out_dir), 'cells': len(r['cells']), 'prisoners': len(r['prisoners']),
                       'cell_status': collections.Counter(c['status'] for c in r['cells']),
                       'prisoner_status': collections.Counter(p['status'] for p in r['prisoners']),
                       'twins': len(r['twins']), 'cracks': len(r['cracks']),
+                      'features': collections.Counter(f['kind'] for f in r['features']),
                       'open_promises': sum(not p['done'] for p in r['promises']),
                       'roll_call': 'first census' if not prev else 'see rollcall.md'}, indent=1))
 

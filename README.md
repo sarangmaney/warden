@@ -67,7 +67,9 @@ python3 skills/warden/scripts/warden_census.py path/to/project --plan docs/PLAN.
 | `--out DIR` | where registers go (default `~/Documents/warden/<project>/`) |
 
 Output: `register.md` (the summary), `rollcall.md` (what changed since the last run), `cells.csv`,
-`prisoners.csv`, `cells.tsv` (stable cell numbers a01, a02 ...) and `latest.json`.
+`prisoners.csv`, `cells.tsv` (stable cell numbers a01, a02 ...), `features.csv` and `features.tsv` (the
+feature register: every service, web route group, page and command the code really runs, with stable
+numbers F001, F002 ... and the cells each one reaches) and `latest.json`.
 
 ## Languages and limits
 

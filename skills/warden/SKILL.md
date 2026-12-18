@@ -37,7 +37,8 @@ python3 <skill folder>/scripts/warden_census.py <repo> [--plan PLAN.md TODO.md] 
 - `--run-tests`: runs the project's own test command once (pytest, npm test, go test, cargo test) and records pass/fail as a crack. Run it in the background if the suite is slow.
 - `--no-blame`: skip per-function arrival dates (git blame). Use it for a quick first pass on repos over ~500 files, then run again without it if dates matter.
 - `--runners`: folders of shell scripts outside the repo that start real work (cron/launchd helpers).
-- Output: `~/Documents/warden/<repo-name>/` (change with `--out`): `register.md`, `rollcall.md`, `cells.csv`, `prisoners.csv`, `cells.tsv`, `latest.json` and `history/`.
+- Output: `~/Documents/warden/<repo-name>/` (change with `--out`): `register.md`, `rollcall.md`, `cells.csv`, `prisoners.csv`, `cells.tsv`, `features.csv`, `features.tsv`, `latest.json` and `history/`.
+- **Feature register** (`features.csv`): every feature the code really runs (services, scheduled jobs, web route groups, pages, commands), each with a stable number (F001 ...), its entry file and the cells it reaches. Numbers are kept in `features.tsv`, so a feature keeps its number in every later census.
 - It works on any language: Python is parsed properly; JS/TS, Go, Ruby, Swift, Kotlin, Java, Rust, PHP, Dart and shell are read by pattern. If Python is older than 3.12, it re-runs itself under a newer one when it finds one, so newer syntax is not reported as broken.
 
 ## Step 2: walk the cells (your judgement)
@@ -47,8 +48,9 @@ Read `register.md` and `rollcall.md`, then the parts of `latest.json` you need. 
 1. **Cracks.** Open each one. Confirm it is real (not a file that exists but is ignored, not a syntax the script could not read). Real ones go first in the report.
 2. **Twins.** `same file` and `same body` are copies. Decide for each: deliberate (snapshot, vendored, generated) or drift (one copy got fixes, the other did not). For drift, compare the copies and say which one is ahead. `same name` is only a hint; check the biggest ones.
 3. **Idle prisoners and idle cells.** For each: what it was meant to do (docstring, name, git log of the file, the commit that added it), whether something calls it in a way the script cannot see, and a **suggested job**: the exact caller or route where it should work, or "retire" if a newer prisoner does the same job (name it).
-4. **Escaped prisoners.** Go through the open promises (`latest.json` → `promises`) and the plan. For each, search the register and the code for what delivers it. Mark **found** (cell:line), **partial** (what is missing) or **escaped** (no code). Skip items that are not code (calls to make, documents to send), and say you skipped them.
-5. **"Working" is reachability, not proof.** Spot-check a few important working prisoners: does the route or service really call them with real data?
+4. **Unregistered features.** Compare the feature register with the project's own feature list or plan: features in code that no list mentions, and listed features marked removed that still run.
+5. **Escaped prisoners.** Go through the open promises (`latest.json` → `promises`) and the plan. For each, search the register and the code for what delivers it. Mark **found** (cell:line), **partial** (what is missing) or **escaped** (no code). Skip items that are not code (calls to make, documents to send), and say you skipped them.
+6. **"Working" is reachability, not proof.** Spot-check a few important working prisoners: does the route or service really call them with real data?
 
 ## Step 3: write the warden's report
 
